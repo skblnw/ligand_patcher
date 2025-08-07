@@ -84,6 +84,19 @@ Examples:
         help='Suffix for backup files (default: .backup)'
     )
     
+    patch_parser.add_argument(
+        '--no-counter-ions',
+        action='store_true',
+        help='Do not add counter ions for charged ligands'
+    )
+    
+    patch_parser.add_argument(
+        '--restraint-force',
+        type=float,
+        default=1000.0,
+        help='Force constant for position restraints in kJ/mol/nm² (default: 1000.0)'
+    )
+    
     return parser
 
 
@@ -136,7 +149,9 @@ def cmd_patch(args):
             system_dir=args.system_dir,
             ligand_dir=args.ligand_dir,
             output_dir=args.output_dir,
-            dry_run=args.dry_run
+            dry_run=args.dry_run,
+            add_counter_ions=not args.no_counter_ions,
+            restraint_force=args.restraint_force
         )
         
         # Run patching process

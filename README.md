@@ -18,6 +18,9 @@ A streamlined Python tool for integrating ligands into CHARMM-GUI generated memb
 - **Simple Integration**: Direct coordinate insertion from ligand PDB to system GRO files
 - **Automatic Topology Updates**: Seamless ligand topology and parameter integration
 - **Equilibration Restraints**: Automated restraint configuration for stable equilibration
+- **Atomtype Management**: Automatically merges missing atomtypes from ligand into system forcefield
+- **Charge Neutralization**: Handles charged ligands by adding appropriate counter ions
+- **Position Restraints**: Generates default position restraints for ligand heavy atoms
 - **Safe Operations**: Automatic backup of original files
 - **Dry Run Mode**: Preview changes before applying them
 - **Comprehensive Testing**: Built-in validation and testing suite
@@ -99,20 +102,33 @@ ligand-charmm-gui-xxx/
 
 ## How It Works
 
-The tool performs three automated steps:
+The tool performs automated steps:
 
-### 1. Coordinate Integration
+### 1. Atomtype Merging
+- Extracts atomtypes from ligand forcefield files
+- Identifies missing atomtypes in system forcefield
+- Merges required atomtypes into system forcefield.itp
+
+### 2. Coordinate Integration
 - Extracts ligand atoms from `ligandrm.pdb`
 - Converts PDB format to GROMACS GRO format
 - Appends ligand coordinates to system GRO file
 - Updates total atom count
 
-### 2. Topology Updates
+### 3. Topology Updates
 - Copies ligand ITP file to system topology directory
 - Adds `#include "toppar/LIGAND.itp"` to main topology
 - Updates `[molecules]` section with ligand entry
+- Adds position restraints section to ligand ITP
 
-### 3. Restraint Configuration
+### 4. Charge Neutralization
+- Calculates net charge of ligand
+- Determines required counter ions (Na+ or Cl-)
+- Updates topology with counter ion counts
+- Note: Use `gmx genion` to place ions in structure
+
+### 5. Restraint Configuration
+- Generates position restraints for ligand heavy atoms
 - Adds ligand restraints to equilibration MDP files
 - Configures `-DPOSRES_LIGAND -DPOSRES_FC_LIGAND=1000.0`
 - Maintains existing system restraints
@@ -123,7 +139,11 @@ The tool performs three automated steps:
 
 - **Ligand Positioning**: The ligand coordinates depend entirely on your input file preparation. Verify the ligand position, orientation, and potential clashes with the system before proceeding.
 
-- **Restraint Configuration**: Ligand restraints may be missing even if the simulation runs without errors. This depends on whether restraint definitions were included in your ligand input files. Check that appropriate restraints are applied during equilibration.
+- **Atomtype Compatibility**: The tool automatically merges missing atomtypes from the ligand forcefield. Verify that merged atomtypes don't conflict with existing system parameters.
+
+- **Charge Neutralization**: For charged ligands, counter ions are added to the topology but not placed in the structure. Use `gmx genion` to place ions after solvation.
+
+- **Restraint Configuration**: Position restraints are automatically generated for ligand heavy atoms. Review and adjust the restraint force constant as needed for your system.
 
 ## Usage Examples
 
@@ -141,6 +161,12 @@ ligand-patcher patch system-dir ligand-dir --output my-patched-system
 
 # Custom backup suffix
 ligand-patcher patch system-dir ligand-dir --backup-suffix .original
+
+# Disable counter ion addition for charged ligands
+ligand-patcher patch system-dir ligand-dir --no-counter-ions
+
+# Custom restraint force constant (kJ/mol/nm²)
+ligand-patcher patch system-dir ligand-dir --restraint-force 2000
 ```
 
 ### Programmatic Interface
@@ -157,7 +183,9 @@ patcher = LigandPatcher(
     system_dir="system-charmm-gui-123",
     ligand_dir="ligand-charmm-gui-456", 
     output_dir="patched-system",
-    dry_run=True
+    dry_run=True,
+    add_counter_ions=True,
+    restraint_force=1000.0
 )
 patcher.patch()
 ```

@@ -160,3 +160,249 @@ def get_equilibration_mdp_files(system_dir):
             mdp_files.append(mdp_file)
     
     return mdp_files
+
+
+def extract_atomtypes_from_itp(itp_file):
+    """Extract atomtype definitions from an ITP file."""
+    atomtypes = {}
+    in_atomtypes = False
+    
+    with open(itp_file, 'r') as f:
+        for line in f:
+            line = line.strip()
+            
+            # Check for atomtypes section
+            if line == '[ atomtypes ]':
+                in_atomtypes = True
+                continue
+            elif line.startswith('[') and in_atomtypes:
+                in_atomtypes = False
+                break
+            
+            # Parse atomtype lines
+            if in_atomtypes and line and not line.startswith(';'):
+                parts = line.split()
+                if len(parts) >= 7:  # Standard atomtype format
+                    name = parts[0]
+                    atomtypes[name] = line
+    
+    return atomtypes
+
+
+def extract_atomtypes_from_ligand(ligand_dir):
+    """Extract all unique atomtypes from ligand directory."""
+    all_atomtypes = {}
+    
+    # Check main ligand ITP
+    ligand_itp = find_ligand_itp_file(ligand_dir)
+    itp_atomtypes = extract_atomtypes_from_itp(ligand_itp)
+    all_atomtypes.update(itp_atomtypes)
+    
+    # Check toppar directory for additional force field files
+    toppar_dir = os.path.join(ligand_dir, 'toppar')
+    if os.path.exists(toppar_dir):
+        for filename in os.listdir(toppar_dir):
+            if filename.endswith('.itp'):
+                itp_path = os.path.join(toppar_dir, filename)
+                atomtypes = extract_atomtypes_from_itp(itp_path)
+                all_atomtypes.update(atomtypes)
+    
+    # Also check ligand gromacs directory
+    gromacs_dir = os.path.join(ligand_dir, 'gromacs')
+    if os.path.exists(gromacs_dir):
+        # Look for charmm36.itp or forcefield.itp
+        for ff_file in ['charmm36.itp', 'forcefield.itp']:
+            ff_path = os.path.join(gromacs_dir, ff_file)
+            if os.path.exists(ff_path):
+                atomtypes = extract_atomtypes_from_itp(ff_path)
+                all_atomtypes.update(atomtypes)
+    
+    return all_atomtypes
+
+
+def get_ligand_atomtypes_from_itp(itp_file):
+    """Get list of atomtypes used in a ligand ITP file."""
+    used_atomtypes = set()
+    in_atoms = False
+    
+    with open(itp_file, 'r') as f:
+        for line in f:
+            line = line.strip()
+            
+            # Check for atoms section
+            if line == '[ atoms ]':
+                in_atoms = True
+                continue
+            elif line.startswith('[') and in_atoms:
+                in_atoms = False
+                break
+            
+            # Parse atom lines
+            if in_atoms and line and not line.startswith(';'):
+                parts = line.split()
+                if len(parts) >= 8:  # Standard atom format
+                    atomtype = parts[1]
+                    used_atomtypes.add(atomtype)
+    
+    return used_atomtypes
+
+
+def merge_atomtypes_to_forcefield(system_dir, ligand_atomtypes, used_types):
+    """Merge missing atomtypes into system forcefield.itp."""
+    forcefield_path = os.path.join(system_dir, 'gromacs', 'toppar', 'forcefield.itp')
+    
+    if not os.path.exists(forcefield_path):
+        raise FileNotFoundError(f"Forcefield file not found: {forcefield_path}")
+    
+    # Read existing atomtypes
+    existing_atomtypes = extract_atomtypes_from_itp(forcefield_path)
+    
+    # Find missing atomtypes
+    missing_types = {}
+    for atomtype in used_types:
+        if atomtype not in existing_atomtypes and atomtype in ligand_atomtypes:
+            missing_types[atomtype] = ligand_atomtypes[atomtype]
+    
+    if not missing_types:
+        return False  # No missing atomtypes
+    
+    # Backup forcefield.itp
+    backup_file(forcefield_path)
+    
+    # Read forcefield file
+    with open(forcefield_path, 'r') as f:
+        lines = f.readlines()
+    
+    # Find insertion point (end of atomtypes section)
+    insert_idx = None
+    in_atomtypes = False
+    for i, line in enumerate(lines):
+        if '[ atomtypes ]' in line:
+            in_atomtypes = True
+        elif in_atomtypes and line.strip().startswith('['):
+            insert_idx = i
+            break
+    
+    if insert_idx is None:
+        # If no section after atomtypes, insert at end of file
+        for i in range(len(lines) - 1, -1, -1):
+            if lines[i].strip() and not lines[i].strip().startswith(';'):
+                insert_idx = i + 1
+                break
+    
+    # Insert missing atomtypes
+    if insert_idx is not None:
+        # Add comment
+        lines.insert(insert_idx, '; Added atomtypes from ligand\n')
+        insert_idx += 1
+        
+        # Add each missing atomtype
+        for atomtype, definition in sorted(missing_types.items()):
+            lines.insert(insert_idx, definition + '\n')
+            insert_idx += 1
+        
+        # Add blank line
+        lines.insert(insert_idx, '\n')
+    
+    # Write updated file
+    with open(forcefield_path, 'w') as f:
+        f.writelines(lines)
+    
+    return True
+
+
+def calculate_ligand_charge(itp_file):
+    """Calculate the net charge of a ligand from its ITP file."""
+    total_charge = 0.0
+    in_atoms = False
+    
+    with open(itp_file, 'r') as f:
+        for line in f:
+            line = line.strip()
+            
+            # Check for atoms section
+            if line == '[ atoms ]':
+                in_atoms = True
+                continue
+            elif line.startswith('[') and in_atoms:
+                in_atoms = False
+                break
+            
+            # Parse atom lines
+            if in_atoms and line and not line.startswith(';'):
+                parts = line.split()
+                if len(parts) >= 7:  # Standard atom format
+                    charge = float(parts[6])
+                    total_charge += charge
+    
+    return round(total_charge, 3)
+
+
+def generate_position_restraints(itp_file, force_constant=1000.0):
+    """Generate position restraints section for ligand ITP file."""
+    heavy_atoms = []
+    in_atoms = False
+    
+    with open(itp_file, 'r') as f:
+        for line in f:
+            line = line.strip()
+            
+            # Check for atoms section
+            if line == '[ atoms ]':
+                in_atoms = True
+                continue
+            elif line.startswith('[') and in_atoms:
+                in_atoms = False
+                break
+            
+            # Parse atom lines to find heavy atoms
+            if in_atoms and line and not line.startswith(';'):
+                parts = line.split()
+                if len(parts) >= 8:  # Standard atom format
+                    atom_number = int(parts[0])
+                    atom_name = parts[4]
+                    mass = float(parts[7])
+                    
+                    # Heavy atoms have mass > 2.0 (excludes H)
+                    if mass > 2.0:
+                        heavy_atoms.append(atom_number)
+    
+    # Generate position restraints section
+    restraints = []    
+    restraints.append('\n#ifdef POSRES_LIGAND\n')
+    restraints.append('[ position_restraints ]\n')
+    restraints.append('; atom  funct  fcx        fcy        fcz\n')
+    
+    for atom_num in heavy_atoms:
+        restraints.append(f'{atom_num:6d}     1  POSRES_FC_LIGAND  POSRES_FC_LIGAND  POSRES_FC_LIGAND\n')
+    
+    restraints.append('#endif\n')
+    
+    return restraints
+
+
+def add_position_restraints_to_itp(itp_file):
+    """Add position restraints section to ligand ITP file."""
+    # Read ITP file
+    with open(itp_file, 'r') as f:
+        lines = f.readlines()
+    
+    # Check if position restraints already exist
+    for line in lines:
+        if 'position_restraints' in line:
+            return False  # Already has restraints
+    
+    # Generate restraints
+    restraints = generate_position_restraints(itp_file)
+    
+    # Find end of file or last section
+    insert_idx = len(lines)
+    
+    # Add restraints at end
+    lines.extend(restraints)
+    
+    # Write updated file
+    with open(itp_file, 'w') as f:
+        f.writelines(lines)
+    
+    return True

@@ -8,14 +8,18 @@ from pathlib import Path
 from .utils import (
     backup_file, validate_system_directory, validate_ligand_directory,
     parse_gro_header, update_gro_header, get_ligand_name_from_yml,
-    find_ligand_itp_file, pdb_to_gro_line, get_equilibration_mdp_files
+    find_ligand_itp_file, pdb_to_gro_line, get_equilibration_mdp_files,
+    extract_atomtypes_from_ligand, get_ligand_atomtypes_from_itp,
+    merge_atomtypes_to_forcefield, calculate_ligand_charge,
+    add_position_restraints_to_itp
 )
 
 
 class LigandPatcher:
     """Main class for patching CHARMM-GUI systems with ligands."""
     
-    def __init__(self, system_dir, ligand_dir, output_dir=None, dry_run=False):
+    def __init__(self, system_dir, ligand_dir, output_dir=None, dry_run=False, 
+                 add_counter_ions=True, restraint_force=1000.0):
         """
         Initialize LigandPatcher.
         
@@ -24,11 +28,15 @@ class LigandPatcher:
             ligand_dir (str): Path to ligand-charmm-gui-xxx directory  
             output_dir (str, optional): Output directory. Defaults to system_dir.
             dry_run (bool): If True, only show what would be done without making changes
+            add_counter_ions (bool): If True, add counter ions for charged ligands
+            restraint_force (float): Force constant for position restraints (kJ/mol/nm²)
         """
         self.system_dir = Path(system_dir)
         self.ligand_dir = Path(ligand_dir)
         self.output_dir = Path(output_dir) if output_dir else self.system_dir
         self.dry_run = dry_run
+        self.add_counter_ions = add_counter_ions
+        self.restraint_force = restraint_force
         
         # Set up logging
         logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
@@ -72,10 +80,12 @@ class LigandPatcher:
         """
         Main patching workflow.
         
-        Performs all three steps:
-        1. Add ligand coordinates
-        2. Update topology 
-        3. Update restraints
+        Performs all steps:
+        1. Merge missing atomtypes
+        2. Add ligand coordinates
+        3. Update topology 
+        4. Handle charge neutralization
+        5. Update restraints
         """
         self.logger.info("Starting ligand patching process...")
         
@@ -86,13 +96,19 @@ class LigandPatcher:
         if self.output_dir != self.system_dir:
             self._copy_system_to_output()
         
+        # Step 0: Merge missing atomtypes
+        self.merge_atomtypes()
+        
         # Step 1: Add ligand coordinates
         self.add_ligand_coordinates()
         
         # Step 2: Update topology
         self.update_topology()
         
-        # Step 3: Update restraints
+        # Step 3: Handle charge neutralization if needed
+        self.handle_charge_neutralization()
+        
+        # Step 4: Update restraints
         self.update_restraints()
         
         self.logger.info("Ligand patching completed successfully!")
@@ -115,8 +131,12 @@ class LigandPatcher:
         # Parse ligand PDB to extract coordinates
         ligand_atoms = self._parse_ligand_pdb()
         
-        # Get current system info
-        title, current_atom_count = parse_gro_header(str(self.output_gro))
+        if self.dry_run:
+            # For dry run, use system_gro instead of output_gro
+            title, current_atom_count = parse_gro_header(str(self.system_gro))
+        else:
+            # Get current system info
+            title, current_atom_count = parse_gro_header(str(self.output_gro))
         
         # Calculate new atom count
         new_atom_count = current_atom_count + len(ligand_atoms)
@@ -205,7 +225,7 @@ class LigandPatcher:
         self.logger.info(f"Updated topology for ligand '{ligand_name}'")
     
     def _copy_ligand_itp(self, ligand_itp, ligand_name):
-        """Copy ligand ITP file to system toppar directory."""
+        """Copy ligand ITP file to system toppar directory and add position restraints."""
         toppar_dir = self.output_dir / 'gromacs/toppar'
         toppar_dir.mkdir(exist_ok=True)
         
@@ -214,6 +234,12 @@ class LigandPatcher:
         shutil.copy2(ligand_itp, target_itp)
         
         self.logger.info(f"Copied {ligand_itp} to {target_itp}")
+        
+        # Add position restraints to the copied ITP file
+        if add_position_restraints_to_itp(str(target_itp)):
+            self.logger.info(f"Added position restraints to {target_itp}")
+        else:
+            self.logger.info(f"Position restraints already exist in {target_itp}")
     
     def _update_topology_file(self, ligand_name):
         """Update main topology file to include ligand."""
@@ -303,7 +329,7 @@ class LigandPatcher:
                 # Add ligand restraint to existing defines
                 if '-DPOSRES_LIGAND' not in line:  
                     # Remove newline, add ligand restraint, add newline back
-                    lines[i] = line.rstrip() + f' -DPOSRES_LIGAND -DPOSRES_FC_LIGAND=1000.0\n'
+                    lines[i] = line.rstrip() + f' -DPOSRES_LIGAND -DPOSRES_FC_LIGAND={self.restraint_force}\n'
                 break
         
         # Write updated file
@@ -320,3 +346,110 @@ class LigandPatcher:
         # Full implementation would parse index file and add ligand atoms to SOLU group
         self.logger.info(f"Index file update needed for ligand '{ligand_name}' (manual step required)")
         self.logger.info("Add ligand atoms to [ SOLU ] group in index.ndx manually")
+    
+    def merge_atomtypes(self):
+        """Merge missing atomtypes from ligand into system forcefield."""
+        self.logger.info("Checking for missing atomtypes...")
+        
+        if self.dry_run:
+            self.logger.info("Would check and merge missing atomtypes")
+            return
+        
+        # Extract atomtypes from ligand
+        ligand_atomtypes = extract_atomtypes_from_ligand(str(self.ligand_dir))
+        
+        # Get atomtypes actually used by ligand
+        ligand_itp = find_ligand_itp_file(str(self.ligand_dir))
+        used_types = get_ligand_atomtypes_from_itp(ligand_itp)
+        
+        # Merge missing atomtypes
+        if merge_atomtypes_to_forcefield(str(self.output_dir), ligand_atomtypes, used_types):
+            self.logger.info(f"Merged {len(used_types)} missing atomtypes into forcefield.itp")
+        else:
+            self.logger.info("No missing atomtypes found")
+    
+    def handle_charge_neutralization(self):
+        """Handle charge neutralization for charged ligands."""
+        if not self.add_counter_ions:
+            return
+        
+        self.logger.info("Checking ligand charge...")
+        
+        # Get ligand ITP file
+        ligand_name = get_ligand_name_from_yml(str(self.ligand_yml))
+        ligand_itp = self.output_dir / f'gromacs/toppar/{ligand_name}.itp'
+        
+        if not ligand_itp.exists():
+            self.logger.warning(f"Ligand ITP not found: {ligand_itp}")
+            return
+        
+        # Calculate charge
+        net_charge = calculate_ligand_charge(str(ligand_itp))
+        
+        if abs(net_charge) < 0.01:  # Essentially neutral
+            self.logger.info(f"Ligand is neutral (charge: {net_charge})")
+            return
+        
+        # Determine counter ions needed
+        if net_charge > 0:
+            ion_type = 'CLA'  # Chloride for positive charge
+            ion_count = round(net_charge)
+            self.logger.info(f"Ligand has +{net_charge} charge, need {ion_count} Cl- ions")
+        else:
+            ion_type = 'SOD'  # Sodium for negative charge  
+            ion_count = round(-net_charge)
+            self.logger.info(f"Ligand has {net_charge} charge, need {ion_count} Na+ ions")
+        
+        if self.dry_run:
+            self.logger.info(f"Would add {ion_count} {ion_type} counter ions")
+            return
+        
+        # Update topology to include counter ions
+        self._add_counter_ions_to_topology(ion_type, ion_count)
+    
+    def _add_counter_ions_to_topology(self, ion_type, ion_count):
+        """Add counter ions to topology file."""
+        with open(self.output_top, 'r') as f:
+            lines = f.readlines()
+        
+        # Find molecules section
+        molecules_idx = None
+        for i, line in enumerate(lines):
+            if line.strip() == '[ molecules ]':
+                molecules_idx = i
+                break
+        
+        if molecules_idx is None:
+            self.logger.warning("Could not find [molecules] section for counter ions")
+            return
+        
+        # Find end of molecules section
+        end_idx = len(lines)
+        for i in range(molecules_idx + 2, len(lines)):
+            if lines[i].strip() == '' or lines[i].startswith('['):
+                end_idx = i
+                break
+        
+        # Check if ion type already exists and update count
+        ion_updated = False
+        for i in range(molecules_idx + 2, end_idx):
+            if ion_type in lines[i]:
+                parts = lines[i].split()
+                if len(parts) >= 2:
+                    current_count = int(parts[1])
+                    new_count = current_count + ion_count
+                    lines[i] = f'{ion_type}   \t           {new_count}\n'
+                    ion_updated = True
+                    break
+        
+        # If ion type doesn't exist, add it
+        if not ion_updated:
+            ion_line = f'{ion_type}   \t           {ion_count}\n'
+            lines.insert(end_idx, ion_line)
+        
+        # Write updated file
+        with open(self.output_top, 'w') as f:
+            f.writelines(lines)
+        
+        self.logger.info(f"Added {ion_count} {ion_type} counter ions to topology")
+        self.logger.warning("Note: You will need to use gmx genion to place counter ions in the structure")
