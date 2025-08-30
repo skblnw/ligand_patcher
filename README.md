@@ -133,6 +133,118 @@ The tool performs automated steps:
 - Configures `-DPOSRES_LIGAND -DPOSRES_FC_LIGAND=1000.0`
 - Maintains existing system restraints
 
+## Charge Balancing for Charged Ligands
+
+The tool automatically handles charged ligands to maintain system neutrality, which is crucial for stable MD simulations.
+
+### How Charge Balancing Works
+
+#### Step 1: Charge Calculation
+The tool reads the ligand's ITP file and calculates the net charge:
+```
+[ atoms ] section in NH4.itp:
+HZ1  charge: +0.330
+NZ   charge: -0.320
+HZ2  charge: +0.330
+HZ3  charge: +0.330
+HZ4  charge: +0.330
+-------------------
+Net charge: +1.000
+```
+
+#### Step 2: Counter Ion Selection
+Based on the net charge:
+- **Positive ligand** (+charge) → Adds Cl⁻ ions (CLA)
+- **Negative ligand** (-charge) → Adds Na⁺ ions (SOD)
+- **Neutral ligand** (|charge| < 0.01) → No ions needed
+
+Number of ions = |round(net_charge)|
+
+#### Step 3: Topology Modification
+The tool updates the `[ molecules ]` section in topol.top:
+
+**Before:**
+```
+[ molecules ]
+PROA    1
+POPC    120
+CLA     25
+```
+
+**After (with NH4+ ligand):**
+```
+[ molecules ]
+PROA    1
+POPC    120
+CLA     26    ; 25 original + 1 for NH4+ neutralization
+NH4     1     ; Added ligand
+```
+
+#### Step 4: Ion Placement (Manual Step)
+Counter ions are added to the topology but NOT placed in 3D coordinates. You must use GROMACS tools after patching:
+
+```bash
+# After patching and solvation
+gmx grompp -f ions.mdp -c solvated.gro -p topol.top -o ions.tpr
+gmx genion -s ions.tpr -o system_ions.gro -p topol.top -pname NA -nname CL -neutral
+```
+
+### Practical Examples
+
+#### Example 1: Positively Charged Ligand (NH4+)
+```bash
+ligand-patcher patch system ligand
+# Output: "Ligand has +1.0 charge, need 1 Cl- ions"
+# Result: Adds 1 CLA to topology
+```
+
+#### Example 2: Negatively Charged Ligand (PO4³⁻)
+```bash
+ligand-patcher patch system ligand
+# Output: "Ligand has -3.0 charge, need 3 Na+ ions"
+# Result: Adds 3 SOD to topology
+```
+
+#### Example 3: Neutral Ligand
+```bash
+ligand-patcher patch system ligand
+# Output: "Ligand is neutral (charge: 0.000)"
+# Result: No counter ions added
+```
+
+### Disabling Automatic Charge Balancing
+
+If you prefer to handle charge neutralization manually:
+```bash
+ligand-patcher patch system ligand --no-counter-ions
+```
+
+### Important Considerations
+
+1. **Ion Types**: The tool uses standard CHARMM-GUI ion names (CLA for Cl⁻, SOD for Na⁺)
+2. **Fractional Charges**: Charges are rounded (e.g., +2.7 → 3 Cl⁻ ions)
+3. **Existing Ions**: If the system already has ions, new ones are added to the count
+4. **Force Field Compatibility**: Ensure your force field includes parameters for CLA and SOD
+
+### Complete Workflow for Charged Ligands
+
+```bash
+# Step 1: Patch the system
+ligand-patcher patch system-dir ligand-dir --output patched
+
+# Step 2: Solvate the system (if not already done)
+cd patched/gromacs
+gmx solvate -cp step5_input.gro -cs spc216.gro -o solvated.gro -p topol.top
+
+# Step 3: Add ions to neutralize and reach desired concentration
+gmx grompp -f ions.mdp -c solvated.gro -p topol.top -o ions.tpr
+gmx genion -s ions.tpr -o system_ions.gro -p topol.top -pname NA -nname CL -neutral -conc 0.15
+
+# Step 4: Continue with minimization and equilibration
+gmx grompp -f step6.0_minimization.mdp -c system_ions.gro -p topol.top -o min.tpr
+gmx mdrun -v -deffnm min
+```
+
 ### ⚠️ Important Validation Notes
 
 **Always validate the output before running MD simulations:**
@@ -232,6 +344,27 @@ ls ligand-dir/gromacs/*.itp
 **Permission errors**: Ensure write permissions in target directory
 ```bash
 chmod -R u+w system-directory/
+```
+
+**Charge-related issues**:
+```bash
+# Check ligand charge manually
+grep "qtot" ligand-dir/gromacs/LIGAND.itp | tail -1
+
+# Verify counter ions in topology
+grep -E "CLA|SOD|NA|CL" patched/gromacs/topol.top
+
+# If gmx genion fails, check ion parameters
+grep -E "CLA|SOD" patched/gromacs/toppar/forcefield.itp
+```
+
+**Missing atomtypes error**: 
+```bash
+# Check which atomtypes are missing
+grep "type" ligand-dir/gromacs/*.itp
+
+# Verify atomtypes were merged
+grep "Added atomtypes from ligand" -A 10 patched/gromacs/toppar/forcefield.itp
 ```
 
 ## Contributing
