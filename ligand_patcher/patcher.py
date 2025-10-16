@@ -252,8 +252,14 @@ class LigandPatcher:
         # Find insertion points
         include_idx = None
         molecules_idx = None
+        include_line = f'#include "toppar/{ligand_name}.itp"\n'
+        ligand_already_included = False
         
         for i, line in enumerate(lines):
+            # Check if ligand is already included
+            if include_line.strip() in line.strip():
+                ligand_already_included = True
+                self.logger.info(f"Ligand include statement already exists in topology")
             if line.startswith('#include') and 'TIP3.itp' in line:
                 include_idx = i + 1
             elif line.strip() == '[ molecules ]':
@@ -265,23 +271,33 @@ class LigandPatcher:
         if molecules_idx is None:
             raise ValueError("Could not find [molecules] section")
         
-        # Add include statement
-        include_line = f'#include "toppar/{ligand_name}.itp"\n'
-        lines.insert(include_idx, include_line)
+        # Add include statement if not already present
+        if not ligand_already_included:
+            lines.insert(include_idx, include_line)
+            self.logger.info(f"Added ligand include statement to topology")
+            # Account for inserted include line when accessing molecules section
+            molecules_idx += 1
+        else:
+            # Line already exists, no need to adjust indices
+            pass
         
-        # Add molecule to [molecules] section (after updating indices)
-        molecules_idx += 1  # Account for inserted include line
-        
-        # Find end of molecules section
+        # Find end of molecules section and check if ligand already exists
         end_idx = len(lines)
+        ligand_molecule_exists = False
         for i in range(molecules_idx + 2, len(lines)):  # Skip header and comment
             if lines[i].strip() == '' or lines[i].startswith('['):
                 end_idx = i
                 break
+            # Check if ligand molecule already exists in the section
+            if lines[i].strip().startswith(ligand_name):
+                ligand_molecule_exists = True
+                self.logger.info(f"Ligand '{ligand_name}' already exists in [molecules] section")
         
-        # Insert ligand molecule entry
-        ligand_molecule_line = f'{ligand_name}   \t           1\n'
-        lines.insert(end_idx, ligand_molecule_line)
+        # Insert ligand molecule entry if not already present
+        if not ligand_molecule_exists:
+            ligand_molecule_line = f'{ligand_name}   \t           1\n'
+            lines.insert(end_idx, ligand_molecule_line)
+            self.logger.info(f"Added ligand '{ligand_name}' to [molecules] section")
         
         # Write updated file
         with open(self.output_top, 'w') as f:
