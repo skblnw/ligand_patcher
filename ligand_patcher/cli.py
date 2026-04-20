@@ -151,7 +151,8 @@ def cmd_patch(args):
             output_dir=args.output_dir,
             dry_run=args.dry_run,
             add_counter_ions=not args.no_counter_ions,
-            restraint_force=args.restraint_force
+            restraint_force=args.restraint_force,
+            backup_suffix=args.backup_suffix,
         )
         
         # Run patching process
